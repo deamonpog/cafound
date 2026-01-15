@@ -96,6 +96,6 @@ if __name__ == "__main__":
     #     rule = int(sys.argv[1])
     # generate_rule_data(rule_number=rule)
     
-    # for rule in range(100, 140):
-    #     generate_rule_data(rule_number=rule, size=32, steps=15, num_runs=10)
-    generate_rule_data(rule_number=110, size=32, steps=200, num_runs=1000)
+    for rule in range(100, 140):
+        generate_rule_data(rule_number=rule, size=32, steps=100, num_runs=100)
+    # generate_rule_data(rule_number=110, size=32, steps=200, num_runs=1000)

@@ -1,6 +1,4 @@
-
 import json
-import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Tuple
@@ -22,7 +20,7 @@ class Config:
 
     lattice_width: int = 32      # must match generation size
     patch_size: int = 8          # 8-bit patches => vocab 256
-    window_T: int = 32           # number of time rows per sample
+    window_T: int = 16           # number of time rows per sample
 
     # model
     d_model: int = 256
@@ -57,16 +55,16 @@ def bits_to_patches(bits: List[int], patch_size: int) -> List[int]:
 
 
 # ----------------------------
-# Dataset: space-time windows -> rule label
+# Dataset: space-time windows -> rule label (+ time/space ids)
 # ----------------------------
 class CARuleWindowDataset(Dataset):
     """
     Each sample is a window of T consecutive states from one run.
-    Input tokens are flattened: [CLS] + (T * S) patch tokens.
-      - T = window_T
-      - S = lattice_width / patch_size
+    Tokens are flattened: [CLS] + (T * S) patch tokens.
+    Additionally returns:
+      - time_ids per token in [0..T] (T reserved for CLS)
+      - space_ids per token in [0..S] (S reserved for CLS)
     Label is rule_id in [0..num_rules-1].
-    Split is done outside this dataset (by runs) to avoid leakage.
     """
     def __init__(
         self,
@@ -87,9 +85,8 @@ class CARuleWindowDataset(Dataset):
             raise ValueError("lattice_width must be divisible by patch_size")
         self.S = lattice_width // patch_size  # patches per row
 
-        # Pre-tokenize all runs as patch-rows: run_rows[t] = [patch tokens length S]
+        # Pre-tokenize all runs as patch-rows: rows_patches[t] = [patch tokens length S]
         self.tokenized: List[Tuple[List[List[int]], int]] = []
-        # Each entry: (rows_patches, label)
         for rule, runs in runs_by_rule.items():
             label = rule_to_label[rule]
             for r in runs:
@@ -118,27 +115,47 @@ class CARuleWindowDataset(Dataset):
         rows_patches, label = self.tokenized[run_idx]
 
         window = rows_patches[start : start + self.window_T]  # list length T, each length S
-        flat_tokens = [self.cls_token_id]
-        for row in window:
-            flat_tokens.extend(row)
 
-        x = torch.tensor(flat_tokens, dtype=torch.long)  # (1 + T*S,)
+        # Flatten tokens + build time/space id arrays aligned to tokens
+        flat_tokens = [self.cls_token_id]
+        time_ids = [self.window_T]  # CLS time id = T
+        space_ids = [self.S]        # CLS space id = S
+
+        for t, row in enumerate(window):
+            for s, tok in enumerate(row):
+                flat_tokens.append(tok)
+                time_ids.append(t)
+                space_ids.append(s)
+
+        x = torch.tensor(flat_tokens, dtype=torch.long)   # (1 + T*S,)
+        tpos = torch.tensor(time_ids, dtype=torch.long)   # (1 + T*S,)
+        spos = torch.tensor(space_ids, dtype=torch.long)  # (1 + T*S,)
         y = torch.tensor(label, dtype=torch.long)
-        return x, y
+        return x, tpos, spos, y
 
 
 # ----------------------------
-# Transformer classifier
+# Transformer classifier with time+space embeddings
 # ----------------------------
 class TransformerRuleClassifier(nn.Module):
-    def __init__(self, vocab_size: int, seq_len: int, num_classes: int,
-                 d_model: int, n_heads: int, n_layers: int, dropout: float):
+    def __init__(
+        self,
+        vocab_size: int,
+        seq_len: int,
+        num_classes: int,
+        d_model: int,
+        n_heads: int,
+        n_layers: int,
+        dropout: float,
+        time_size: int,   # = window_T + 1 (CLS)
+        space_size: int,  # = S + 1 (CLS)
+    ):
         super().__init__()
         self.seq_len = seq_len
 
         self.tok_emb = nn.Embedding(vocab_size, d_model)
-        self.pos_emb = nn.Parameter(torch.zeros(1, seq_len, d_model))
-        nn.init.normal_(self.pos_emb, mean=0.0, std=0.02)
+        self.time_emb = nn.Embedding(time_size, d_model)
+        self.space_emb = nn.Embedding(space_size, d_model)
 
         layer = nn.TransformerEncoderLayer(
             d_model=d_model,
@@ -151,20 +168,20 @@ class TransformerRuleClassifier(nn.Module):
         )
         self.encoder = nn.TransformerEncoder(layer, num_layers=n_layers)
         self.ln_f = nn.LayerNorm(d_model)
-
-        # classify from CLS token
         self.head = nn.Linear(d_model, num_classes)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, tpos: torch.Tensor, spos: torch.Tensor) -> torch.Tensor:
         """
-        x: (B, seq_len) token ids
+        x:    (B, seq_len) token ids
+        tpos: (B, seq_len) time ids in [0..T] (T reserved for CLS)
+        spos: (B, seq_len) space ids in [0..S] (S reserved for CLS)
         returns logits: (B, num_classes)
         """
         B, L = x.shape
         if L != self.seq_len:
             raise ValueError(f"Expected seq_len={self.seq_len}, got {L}")
 
-        h = self.tok_emb(x) + self.pos_emb
+        h = self.tok_emb(x) + self.time_emb(tpos) + self.space_emb(spos)
         h = self.encoder(h)
         h = self.ln_f(h)
 
@@ -173,8 +190,8 @@ class TransformerRuleClassifier(nn.Module):
         return logits
 
     @torch.no_grad()
-    def predict_topk(self, x: torch.Tensor, k: int = 5):
-        logits = self.forward(x)
+    def predict_topk(self, x: torch.Tensor, tpos: torch.Tensor, spos: torch.Tensor, k: int = 5):
+        logits = self.forward(x, tpos, spos)
         probs = F.softmax(logits, dim=-1)
         top_p, top_i = torch.topk(probs, k=min(k, probs.size(-1)), dim=-1)
         return top_i, top_p
@@ -184,7 +201,6 @@ class TransformerRuleClassifier(nn.Module):
 # Helpers: load + split runs per rule
 # ----------------------------
 def load_runs_for_rule(json_path: Path) -> List[dict]:
-    # your generator saves a list of runs
     return json.loads(json_path.read_text())
 
 
@@ -194,7 +210,6 @@ def split_runs(runs: List[dict], train_frac: float, seed: int) -> Tuple[List[dic
     n_train = max(1, int(train_frac * len(runs)))
     train = [runs[i] for i in perm[:n_train]]
     val = [runs[i] for i in perm[n_train:]]
-    # if val ends up empty, steal one from train
     if len(val) == 0 and len(train) > 1:
         val = [train.pop()]
     return train, val
@@ -205,14 +220,15 @@ def eval_topk(model, loader, device, k_list=(1, 3, 5)):
     model.eval()
     total = 0
     correct = {k: 0 for k in k_list}
-    for x, y in loader:
-        x, y = x.to(device), y.to(device)
-        logits = model(x)
+
+    for x, tpos, spos, y in loader:
+        x, tpos, spos, y = x.to(device), tpos.to(device), spos.to(device), y.to(device)
+        logits = model(x, tpos, spos)
         probs = F.softmax(logits, dim=-1)
         total += y.size(0)
 
         for k in k_list:
-            topk = torch.topk(probs, k=min(k, probs.size(-1)), dim=-1).indices  # (B,k)
+            topk = torch.topk(probs, k=min(k, probs.size(-1)), dim=-1).indices
             hit = (topk == y.unsqueeze(-1)).any(dim=-1).sum().item()
             correct[k] += hit
 
@@ -226,7 +242,6 @@ def eval_topk(model, loader, device, k_list=(1, 3, 5)):
 def main(cfg: Config):
     torch.manual_seed(cfg.seed)
 
-    # Load data for rules in range
     data_dir = Path(cfg.data_dir)
     rules = list(range(cfg.rule_start, cfg.rule_end_exclusive))
 
@@ -245,13 +260,15 @@ def main(cfg: Config):
     rule_to_label = {r: i for i, r in enumerate(rules)}
     label_to_rule = {i: r for r, i in rule_to_label.items()}
 
-    # CLS token id is placed after patch vocab: patch vocab = 2^patch_size
+    # Token vocab: 0..255 for patches, and 256 for CLS
     patch_vocab = 2 ** cfg.patch_size  # 256
     cls_token_id = patch_vocab
     vocab_size = patch_vocab + 1       # 257
 
-    S = cfg.lattice_width // cfg.patch_size
-    seq_len = 1 + cfg.window_T * S     # [CLS] + T*S
+    S = cfg.lattice_width // cfg.patch_size           # patches per row
+    seq_len = 1 + cfg.window_T * S                    # tokens per sample
+    time_size = cfg.window_T + 1                      # 0..T (CLS at T)
+    space_size = S + 1                                # 0..S (CLS at S)
 
     train_ds = CARuleWindowDataset(
         runs_by_rule=train_runs_by_rule,
@@ -281,15 +298,17 @@ def main(cfg: Config):
         n_heads=cfg.n_heads,
         n_layers=cfg.n_layers,
         dropout=cfg.dropout,
+        time_size=time_size,
+        space_size=space_size,
     ).to(cfg.device)
 
     opt = torch.optim.AdamW(model.parameters(), lr=cfg.lr, weight_decay=cfg.weight_decay)
 
     for epoch in range(1, cfg.epochs + 1):
         model.train()
-        for x, y in train_loader:
-            x, y = x.to(cfg.device), y.to(cfg.device)
-            logits = model(x)
+        for x, tpos, spos, y in train_loader:
+            x, tpos, spos, y = x.to(cfg.device), tpos.to(cfg.device), spos.to(cfg.device), y.to(cfg.device)
+            logits = model(x, tpos, spos)
             loss = F.cross_entropy(logits, y)
 
             opt.zero_grad(set_to_none=True)
@@ -303,12 +322,15 @@ def main(cfg: Config):
             f"top1={metrics[1]*100:.1f}% | top3={metrics[3]*100:.1f}% | top5={metrics[5]*100:.1f}%"
         )
 
-    # Quick demo: pick one batch from val and print top-5 predicted rules for 1 sample
+    # Demo inference: print top-5 predicted rules for 1 sample
     model.eval()
-    x, y = next(iter(val_loader))
+    x, tpos, spos, y = next(iter(val_loader))
     x = x[:1].to(cfg.device)
+    tpos = tpos[:1].to(cfg.device)
+    spos = spos[:1].to(cfg.device)
     y_true = y[0].item()
-    top_i, top_p = model.predict_topk(x, k=5)
+
+    top_i, top_p = model.predict_topk(x, tpos, spos, k=5)
     top_i = top_i[0].tolist()
     top_p = top_p[0].tolist()
 
@@ -325,7 +347,7 @@ if __name__ == "__main__":
         rule_end_exclusive=140,
         lattice_width=32,
         patch_size=8,
-        window_T=16,
+        window_T=32,
         epochs=15,
     )
     main(cfg)
